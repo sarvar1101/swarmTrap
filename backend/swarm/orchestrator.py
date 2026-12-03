@@ -34,8 +34,9 @@ class SwarmOrchestrator:
         self.recent_events: List[Dict[str, Any]] = []
         self.event_subscribers: List[asyncio.Queue] = []
         self.attacker_start_time: Optional[float] = None
-        self.last_attacker_activity: float = time.time()
+        self.last_attacker_activity: float = 0.0
         self.dwell_time_accumulator: float = 0.0
+        self._decoy_seq: int = 0
         self.pheromone_decay_rate: float = CONFIG.DEFAULT_PHEROMONE_DECAY_RATE
         self.set_pheromone_decay_rate(pheromone_decay_rate)
 
@@ -194,18 +195,50 @@ class SwarmOrchestrator:
             except asyncio.QueueFull:
                 pass
 
+    def _allocate_unique_ip(self, prefix: str, start_octet: int, end_octet: int) -> Optional[str]:
+        """Allocate an unused IPv4 address in the given last-octet range."""
+        used_ips = {node.ip for node in self.nodes.values()}
+        candidates = [
+            f"{prefix}{octet}"
+            for octet in range(start_octet, end_octet + 1)
+            if f"{prefix}{octet}" not in used_ips
+        ]
+        if not candidates:
+            return None
+        return random.choice(candidates)
+
+    def _allocate_decoy_ip(self) -> str:
+        """Allocate a unique IP for a synthetic decoy node."""
+        ip = self._allocate_unique_ip("10.200.99.", 1, 254)
+        if ip is not None:
+            return ip
+        fallback = self._allocate_unique_ip("10.200.98.", 1, 254)
+        if fallback is not None:
+            return fallback
+        return f"10.200.97.{(self._decoy_seq % 250) + 1}"
+
+    def _commit_idle_dwell(self, now: float) -> float:
+        """Commit completed session dwell time once the 30s idle window elapses."""
+        if self.attacker_start_time is None:
+            return self.dwell_time_accumulator
+
+        if (now - self.last_attacker_activity) < 30.0:
+            return self.dwell_time_accumulator + max(0.0, now - self.attacker_start_time)
+
+        session_elapsed = max(0.0, self.last_attacker_activity - self.attacker_start_time)
+        self.dwell_time_accumulator += session_elapsed
+        self.attacker_start_time = None
+        return self.dwell_time_accumulator
+
     def get_state_sync(self) -> Dict[str, Any]:
         """Generate SWARM_STATE_SYNC telemetry snapshot."""
         now = time.time()
-        # Dwell time calculation
-        if self.attacker_start_time and (now - self.last_attacker_activity < 30.0):
-            dwell = self.dwell_time_accumulator + (now - self.attacker_start_time)
-        else:
-            dwell = self.dwell_time_accumulator
+        dwell = self._commit_idle_dwell(now)
 
         return {
             "type": "SWARM_STATE_SYNC",
             "timestamp": round(now, 3),
+            "pheromone_decay_rate": round(self.pheromone_decay_rate, 3),
             "metrics": {
                 "active_nodes": len(self.nodes),
                 "isolated_bubbles": self.bubble_count,
@@ -228,6 +261,7 @@ class SwarmOrchestrator:
     ) -> Dict[str, Any]:
         """Handles an incoming attack probe, triggers pheromone cascade & RL mutation."""
         now = time.time()
+        self._commit_idle_dwell(now)
         if self.attacker_start_time is None:
             self.attacker_start_time = now
         self.last_attacker_activity = now
@@ -316,6 +350,7 @@ class SwarmOrchestrator:
         event_dict = {
             "type": "SWARM_EVENT",
             "event_id": f"evt-{uuid.uuid4().hex[:6]}",
+            "timestamp": round(now, 3),
             "severity": severity,
             "category": "BITE_DETECTED",
             "source_ip": src_ip,
@@ -354,11 +389,16 @@ class SwarmOrchestrator:
                 n_node = self.nodes.get(n_id)
                 if n_node and not n_node.in_bubble and n_node.status != "COMPROMISED":
                     old_ip = n_node.ip
-                    # Generate new subnet host IP
-                    new_octet = random.randint(100, 220)
-                    new_ip = f"{CONFIG.SUBNET_PREFIX}{new_octet}"
+                    new_ip = self._allocate_unique_ip(CONFIG.SUBNET_PREFIX, 37, 220)
+                    if new_ip is None:
+                        continue
                     n_node.rotate_ip(new_ip)
-                    # Register NAT translation in eBPF/Userspace table
+                    # Update any prior NAT mappings targeting old_ip, and register old_ip -> new_ip
+                    for (orig_ip, orig_port), (mapped_ip, mapped_port) in list(
+                        self.interceptor.mutation_map.items()
+                    ):
+                        if mapped_ip == old_ip:
+                            self.interceptor.set_mutation(orig_ip, orig_port, new_ip, mapped_port)
                     for p in n_node.open_ports:
                         self.interceptor.set_mutation(old_ip, p, new_ip, p)
                     rotated_count += 1
@@ -398,10 +438,9 @@ class SwarmOrchestrator:
                 self.adjacency[target_node.id].add(trap_node.id)
                 return f"Planted honey-token {token_id} on {target_node.id} pointing to active decoy trap {trap_node.id}"
             else:
-                if len(existing_decoys) >= CONFIG.MAX_ACTIVE_DECOYS:
-                    self._prune_oldest_decoys(1)
-                decoy_id = f"decoy-trap-{random.randint(10, 99)}"
-                decoy_ip = f"{CONFIG.SUBNET_PREFIX}{random.randint(221, 240)}"
+                self._decoy_seq += 1
+                decoy_id = f"decoy-trap-{self._decoy_seq:03d}"
+                decoy_ip = self._allocate_decoy_ip()
                 trap_node = MicroNode(
                     node_id=decoy_id,
                     ip=decoy_ip,
@@ -476,8 +515,9 @@ class SwarmOrchestrator:
         ]
 
         for i in range(num_decoys):
-            d_id = f"decoy-{self.bubble_count:02d}-{i+1}"
-            d_ip = f"10.200.99.{self.bubble_count * 10 + i}"
+            self._decoy_seq += 1
+            d_id = f"decoy-{self.bubble_count:02d}-{self._decoy_seq}"
+            d_ip = self._allocate_decoy_ip()
             arch = decoy_archetypes[i % len(decoy_archetypes)]
 
             decoy_node = MicroNode(
@@ -522,7 +562,15 @@ class SwarmOrchestrator:
         self.mutations_executed = 0
         self.captured_ttps.clear()
         self.attacker_start_time = None
+        self.last_attacker_activity = 0.0
         self.dwell_time_accumulator = 0.0
+        self._decoy_seq = 0
         self.recent_events.clear()
+        for q in list(self.event_subscribers):
+            while not q.empty():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
         self._init_topology()
         logger.info("Swarm reset to clean initial state.")

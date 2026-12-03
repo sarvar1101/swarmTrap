@@ -168,6 +168,12 @@ class AttackRequest(BaseModel):
     target_node: Optional[str] = Field(default=None, min_length=1, max_length=64)
 
 
+class DecayConfigRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decay_rate: float = Field(..., ge=0.01, le=1.0, allow_inf_nan=False)
+
+
 class LaunchAttackCommand(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -289,6 +295,13 @@ async def reset_swarm():
     return {"status": "swarm_reset"}
 
 
+@app.post("/api/decay", dependencies=[Depends(require_http_token)])
+async def update_decay_rate(req: DecayConfigRequest):
+    rate = orchestrator.set_pheromone_decay_rate(req.decay_rate)
+    await broadcast_json(orchestrator.get_state_sync())
+    return {"status": "decay_updated", "pheromone_decay_rate": rate}
+
+
 # WebSocket Endpoint
 
 
@@ -347,6 +360,7 @@ async def websocket_swarm_endpoint(websocket: WebSocket):
 
                 elif isinstance(cmd, SetPheromoneDecayCommand):
                     orchestrator.set_pheromone_decay_rate(cmd.decay_rate)
+                    await broadcast_json(orchestrator.get_state_sync())
 
             except json.JSONDecodeError:
                 await websocket.send_text(

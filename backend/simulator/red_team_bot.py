@@ -17,11 +17,16 @@ class RedTeamBot:
 
     def __init__(self, orchestrator=None):
         self.orchestrator = orchestrator
-        self.is_running = False
+        self._active_runs: int = 0
+
+    @property
+    def is_running(self) -> bool:
+        """True while one or more attack scenarios are executing."""
+        return self._active_runs > 0
 
     async def run_scenario(self, scenario_name: str, target_node: Optional[str] = None) -> Dict[str, Any]:
         """Dispatches selected attack scenario."""
-        self.is_running = True
+        self._active_runs += 1
         logger.info(f"Starting Red Team Attack Scenario: {scenario_name}")
 
         try:
@@ -36,7 +41,7 @@ class RedTeamBot:
             else:
                 return await self.scenario_cve_exploit_chain(target_node)
         finally:
-            self.is_running = False
+            self._active_runs = max(0, self._active_runs - 1)
 
     async def scenario_nmap_syn_storm(self) -> Dict[str, Any]:
         """Reconnaissance burst: Fast TCP SYN sweep across DMZ nodes and ports."""

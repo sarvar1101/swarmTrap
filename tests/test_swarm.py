@@ -1,6 +1,8 @@
 """Unit and integration tests for SwarmTrap simulator."""
 
 import asyncio
+import json
+import typing
 import pytest
 from fastapi.testclient import TestClient
 from httpx import AsyncClient, ASGITransport
@@ -11,6 +13,8 @@ from backend.ebpf.loader import UserspacePacketInterceptor
 from backend.main import app, active_attack_tasks, orchestrator
 from backend.rl_engine.agent import RlMtdAgent
 from backend.rl_engine.mitre_mapper import MitreMapper
+from backend.simulator.red_team_bot import RedTeamBot
+from backend.swarm.decoys import DecoyEngine
 from backend.swarm.orchestrator import SwarmOrchestrator
 
 
@@ -248,7 +252,115 @@ def test_websocket_auth_and_pydantic_validation(monkeypatch):
 
             # Valid decay rate updates orchestrator instance state
             ws.send_json({"command": "SET_PHEROMONE_DECAY", "decay_rate": 0.15})
+            sync_decay = ws.receive_json()
+            assert sync_decay["type"] == "SWARM_STATE_SYNC"
+            assert sync_decay["pheromone_decay_rate"] == 0.15
             ws.send_json({"command": "RESET_SWARM"})
             sync_after = ws.receive_json()
             assert sync_after["type"] == "SWARM_STATE_SYNC"
             assert orchestrator.pheromone_decay_rate == 0.15
+
+
+def test_decoy_engine_json_and_redis_resp():
+    """Verify DecoyEngine type hints, valid SQLi JSON, and exact Redis RESP byte lengths."""
+    hints = typing.get_type_hints(DecoyEngine.get_http_response)
+    assert "return" in hints
+
+    status_code, _headers, body = DecoyEngine.get_http_response(
+        "/api/login?u=admin' UNION SELECT 1--", {}, ""
+    )
+    assert status_code == 200
+    parsed = json.loads(body)
+    assert parsed["status"] == "success"
+    assert isinstance(parsed["results"], list) and len(parsed["results"]) > 0
+
+    redis_info = DecoyEngine.get_redis_response("INFO")
+    header, rest = redis_info.split("\r\n", 1)
+    declared_len = int(header.lstrip("$"))
+    assert rest.endswith("\r\n")
+    payload = rest[:-2]
+    assert len(payload.encode("utf-8")) == declared_len
+
+
+def test_orchestrator_dwell_time_unique_ips_and_reset_drain(monkeypatch):
+    """Verify dwell time persists past 30s idle, IPs stay unique, and reset drains queues."""
+    import backend.swarm.orchestrator as orch_mod
+
+    fake_now = [1000.0]
+    monkeypatch.setattr(orch_mod.time, "time", lambda: fake_now[0])
+
+    orch = SwarmOrchestrator()
+    q = orch.subscribe_events()
+
+    evt1 = orch.process_bite("192.168.1.50", "node-01", 80, "SYN", tcp_flags=0x02)
+    assert "timestamp" in evt1
+    assert not q.empty()
+
+    fake_now[0] = 1012.5
+    orch.process_bite("192.168.1.50", "node-01", 80, "GET /cgi-bin/.%2e/bin/sh", tcp_flags=0x18)
+
+    # Advance past the 30s idle window: dwell time must remain 12.5s, not drop to 0.0
+    fake_now[0] = 1050.0
+    sync = orch.get_state_sync()
+    assert sync["metrics"]["attacker_dwell_time_sec"] == 12.5
+    assert sync["pheromone_decay_rate"] == CONFIG.DEFAULT_PHEROMONE_DECAY_RATE
+
+    # Trigger repeated shuffles & bubble isolations and confirm IP uniqueness
+    for i in range(1, 12):
+        node = orch.nodes[f"node-{i:02d}"]
+        orch._execute_mutation("SHUFFLE_TOPOLOGY", node, list(orch.adjacency[node.id]), MitreMapper.classify_payload("SYN", 80), "1.2.3.4", 80)
+        orch._isolate_node_in_bubble(node)
+
+    all_ips = [n.ip for n in orch.nodes.values()]
+    assert len(all_ips) == len(set(all_ips))
+
+    # Reset clears queued events and restores clean idle state
+    orch.reset_swarm()
+    assert q.empty()
+    assert orch.last_attacker_activity == 0.0
+    assert orch.get_state_sync()["metrics"]["attacker_dwell_time_sec"] == 0.0
+
+
+@pytest.mark.anyio
+async def test_rest_decay_endpoint_and_concurrent_bot_state(monkeypatch):
+    """Verify POST /api/decay auth/validation and concurrent RedTeamBot running state."""
+    monkeypatch.setenv("SWARMTRAP_API_TOKEN", "decay-secret")
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res_unauth = await client.post("/api/decay", json={"decay_rate": 0.2})
+        assert res_unauth.status_code == 401
+
+        res_bad = await client.post(
+            "/api/decay",
+            json={"decay_rate": 2.0},
+            headers={"X-API-Key": "decay-secret"},
+        )
+        assert res_bad.status_code == 422
+
+        res_ok = await client.post(
+            "/api/decay",
+            json={"decay_rate": 0.2},
+            headers={"X-API-Key": "decay-secret"},
+        )
+        assert res_ok.status_code == 200
+        assert res_ok.json()["pheromone_decay_rate"] == 0.2
+        assert orchestrator.pheromone_decay_rate == 0.2
+
+    # Concurrent RedTeamBot scenarios preserve is_running until all finish
+    bot = RedTeamBot(orchestrator=SwarmOrchestrator())
+    gate = asyncio.Event()
+
+    async def slow_manual(_target=None):
+        await gate.wait()
+        return {"status": "COMPLETED"}
+
+    monkeypatch.setattr(bot, "scenario_manual_bite", slow_manual)
+    t1 = asyncio.create_task(bot.run_scenario("MANUAL_BITE", "node-01"))
+    t2 = asyncio.create_task(bot.run_scenario("MANUAL_BITE", "node-02"))
+    await asyncio.sleep(0)
+    assert bot.is_running is True
+
+    gate.set()
+    await asyncio.gather(t1, t2)
+    assert bot.is_running is False

@@ -1,8 +1,9 @@
 """Synthetic CVE response templates and deception bait generators."""
 
 import base64
+import json
 import time
-from typing import Dict, Any, Optional
+from typing import Any, Dict, Optional, Tuple
 
 FAKE_PASSWD_BAIT = """root:x:0:0:root:/root:/bin/bash
 daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
@@ -84,12 +85,11 @@ class DecoyEngine:
 
         # SQL Injection in query params or body
         if any(keyword in path_lower or keyword in body_lower for keyword in ["union", "select", "1=1", "' or '", "--", "information_schema"]):
-            content = "{\"status\": \"success\", \"results\": " + str(FAKE_SQLI_CRED_DUMP) + "}"
+            content = json.dumps({"status": "success", "results": FAKE_SQLI_CRED_DUMP})
             return 200, {"Content-Type": "application/json", "Server": "Apache/2.4.49 (Unix)"}, content
 
         # Spring Boot Actuator exposure
         if "/actuator/env" in path_lower or "/actuator/health" in path_lower:
-            import json
             return 200, {"Content-Type": "application/json", "Server": "Tomcat/9.0.50"}, json.dumps(FAKE_SPRING_ACTUATOR_ENV)
 
         # Log4j JNDI probe
@@ -117,7 +117,18 @@ class DecoyEngine:
         if cmd_upper.startswith("PING"):
             return "+PONG\r\n"
         elif cmd_upper.startswith("INFO"):
-            return "$182\r\n# Server\r\nredis_version:5.0.7\r\nos:Linux 5.15.0-x86_64\r\nrole:master\r\nconnected_slaves:2\r\nslave0:ip=10.200.1.28,port=6379,state=online\r\nmaster_repl_offset:149202\r\n# Keyspace\r\ndb0:keys=42,expires=12\r\n\r\n"
+            info_body = (
+                "# Server\r\n"
+                "redis_version:5.0.7\r\n"
+                "os:Linux 5.15.0-x86_64\r\n"
+                "role:master\r\n"
+                "connected_slaves:2\r\n"
+                "slave0:ip=10.200.1.28,port=6379,state=online\r\n"
+                "master_repl_offset:149202\r\n"
+                "# Keyspace\r\n"
+                "db0:keys=42,expires=12\r\n"
+            )
+            return f"${len(info_body.encode('utf-8'))}\r\n{info_body}\r\n"
         elif cmd_upper.startswith("KEYS"):
             return "*3\r\n$13\r\nsession:admin\r\n$11\r\nvault:token\r\n$13\r\nbackup:db_uri\r\n"
         elif cmd_upper.startswith("GET VAULT:TOKEN"):

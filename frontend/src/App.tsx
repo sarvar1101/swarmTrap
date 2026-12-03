@@ -25,6 +25,7 @@ export const App: React.FC = () => {
     qTable,
     isConnected,
     activeAttack,
+    pheromoneDecayRate,
     needsToken,
     authError,
     submitApiToken,
@@ -79,6 +80,7 @@ export const App: React.FC = () => {
         onToggle3D={setIs3D}
         onLaunchAttack={launchAttack}
         onResetSwarm={resetSwarm}
+        decayRate={pheromoneDecayRate}
         onSetDecayRate={setPheromoneDecay}
         isConnected={isConnected}
         activeAttack={activeAttack}

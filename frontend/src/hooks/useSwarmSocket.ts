@@ -76,6 +76,7 @@ export function useSwarmSocket() {
   const [qTable, setQTable] = useState<QTableData | null>(null);
   const [isConnected, setIsConnected] = useState<boolean>(false);
   const [activeAttack, setActiveAttack] = useState<AttackScenario | null>(null);
+  const [pheromoneDecayRate, setPheromoneDecayRate] = useState<number>(0.05);
 
   const [apiToken, setApiTokenState] = useState<string>(getInitialToken);
   const [needsToken, setNeedsToken] = useState<boolean>(() => !getInitialToken());
@@ -213,9 +214,14 @@ export function useSwarmSocket() {
       setTopologyVersion((v) => v + 1);
     }
 
+    if (typeof rawSync.pheromone_decay_rate === 'number') {
+      setPheromoneDecayRate(rawSync.pheromone_decay_rate);
+    }
+
     setStateSync({
       type: 'SWARM_STATE_SYNC',
       timestamp: rawSync.timestamp,
+      pheromone_decay_rate: rawSync.pheromone_decay_rate,
       metrics: rawSync.metrics,
       nodes: nodesArrayRef.current,
       links: linksArrayRef.current,
@@ -376,9 +382,7 @@ export function useSwarmSocket() {
 
   useEffect(() => {
     connect();
-    const qInterval = window.setInterval(fetchQTable, 3000);
     return () => {
-      window.clearInterval(qInterval);
       if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
       if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
       if (qTableTimerRef.current) clearTimeout(qTableTimerRef.current);
@@ -389,7 +393,13 @@ export function useSwarmSocket() {
         wsRef.current.close();
       }
     };
-  }, [connect, fetchQTable]);
+  }, [connect]);
+
+  useEffect(() => {
+    if (!isConnected) return;
+    const qInterval = window.setInterval(fetchQTable, 3000);
+    return () => window.clearInterval(qInterval);
+  }, [isConnected, fetchQTable]);
 
   const sendCommand = useCallback((cmdObj: Record<string, unknown>) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -403,14 +413,30 @@ export function useSwarmSocket() {
       return;
     }
 
-    const endpoint = cmdObj.command === 'RESET_SWARM' ? '/api/reset' : '/api/attack';
-    const body =
-      cmdObj.command === 'RESET_SWARM'
-        ? undefined
-        : JSON.stringify({
-            scenario: cmdObj.scenario || 'CVE_EXPLOIT_CHAIN',
-            target_node: cmdObj.target_node ?? null,
-          });
+    let endpoint = '/api/attack';
+    let body: string | undefined;
+
+    if (cmdObj.command === 'RESET_SWARM') {
+      endpoint = '/api/reset';
+      body = undefined;
+    } else if (cmdObj.command === 'SET_PHEROMONE_DECAY') {
+      endpoint = '/api/decay';
+      body = JSON.stringify({
+        decay_rate: cmdObj.decay_rate,
+      });
+    } else if (cmdObj.command === 'MANUAL_BITE') {
+      endpoint = '/api/attack';
+      body = JSON.stringify({
+        scenario: 'MANUAL_BITE',
+        target_node: cmdObj.target_node ?? null,
+      });
+    } else {
+      endpoint = '/api/attack';
+      body = JSON.stringify({
+        scenario: cmdObj.scenario || 'CVE_EXPLOIT_CHAIN',
+        target_node: cmdObj.target_node ?? null,
+      });
+    }
 
     fetch(endpoint, {
       method: 'POST',
@@ -448,11 +474,21 @@ export function useSwarmSocket() {
 
   const resetSwarm = useCallback(() => {
     setActiveAttack(null);
+    pendingSyncRef.current = null;
+    if (syncTimerRef.current) {
+      clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = null;
+    }
     sendCommand({ command: 'RESET_SWARM' });
     nodesMapRef.current.clear();
     linksMapRef.current.clear();
     nodesArrayRef.current = [];
     linksArrayRef.current = [];
+    setStateSync((prev) => ({
+      ...DEFAULT_SYNC,
+      timestamp: Date.now() / 1000,
+      pheromone_decay_rate: prev.pheromone_decay_rate,
+    }));
     setEvents([]);
     setTopologyVersion((v) => v + 1);
     fetchQTable();
@@ -468,6 +504,7 @@ export function useSwarmSocket() {
   const setPheromoneDecay = useCallback(
     (rate: number) => {
       const clamped = Math.min(1.0, Math.max(0.01, rate));
+      setPheromoneDecayRate(clamped);
       if (decayTimerRef.current) clearTimeout(decayTimerRef.current);
       decayTimerRef.current = window.setTimeout(() => {
         sendCommand({
@@ -494,6 +531,7 @@ export function useSwarmSocket() {
     qTable,
     isConnected,
     activeAttack,
+    pheromoneDecayRate,
     needsToken,
     authError,
     submitApiToken,

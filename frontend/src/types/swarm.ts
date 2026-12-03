@@ -36,6 +36,7 @@ export interface SwarmLink {
 export interface SwarmStateSync {
   type: 'SWARM_STATE_SYNC';
   timestamp: number;
+  pheromone_decay_rate?: number;
   metrics: SwarmMetrics;
   nodes: SwarmNode[];
   links: SwarmLink[];

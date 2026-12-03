@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { AttackScenario } from '../types/swarm';
 import {
   Zap,
@@ -15,6 +15,7 @@ interface ControlBarProps {
   onToggle3D: (next3D: boolean) => void;
   onLaunchAttack: (scenario: AttackScenario) => void;
   onResetSwarm: () => void;
+  decayRate: number;
   onSetDecayRate: (rate: number) => void;
   isConnected: boolean;
   activeAttack: AttackScenario | null;
@@ -25,15 +26,13 @@ export const ControlBar: React.FC<ControlBarProps> = ({
   onToggle3D,
   onLaunchAttack,
   onResetSwarm,
+  decayRate,
   onSetDecayRate,
   isConnected,
   activeAttack,
 }) => {
-  const [decayRate, setDecayRate] = useState<number>(0.05);
-
   const handleDecayChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = parseFloat(e.target.value);
-    setDecayRate(val);
     onSetDecayRate(val);
   };
 
